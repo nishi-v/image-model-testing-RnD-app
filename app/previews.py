@@ -1,4 +1,4 @@
-"""Small cached AVIF gallery thumbnails; generation still uses source files."""
+"""Cached full-size AVIF gallery previews; generation still uses source files."""
 import base64
 import io
 from pathlib import Path
@@ -10,11 +10,9 @@ from PIL import Image, ImageOps
 @st.cache_data(show_spinner=False, max_entries=1024)
 def _thumbnail(path, modified_ns, file_size):
     with Image.open(path) as source:
-        source.draft('RGB', (480, 640))
         image = ImageOps.exif_transpose(source).convert('RGB')
-        image = ImageOps.pad(image, (240, 320), color='#20242c')
         output = io.BytesIO()
-        image.save(output, format='AVIF', quality=45, speed=8)
+        image.save(output, format='AVIF', quality=85, speed=6)
     return 'data:image/avif;base64,' + base64.b64encode(output.getvalue()).decode('ascii')
 
 
@@ -29,7 +27,7 @@ def show_catalog_preview(path, caption=''):
     uri = thumbnail_uri(path)
     st.html(
         f'<figure style="margin:0"><img src="{uri}" alt="{html.escape(caption, quote=True)}" '
-        'loading="lazy" decoding="async" width="240" height="320" '
+        f'loading="lazy" decoding="async" '
         'style="width:100%;height:auto;aspect-ratio:3/4;object-fit:contain;border-radius:6px">'
         f'<figcaption>{html.escape(caption)}</figcaption></figure>'
     )
