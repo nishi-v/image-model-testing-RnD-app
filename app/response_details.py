@@ -69,6 +69,9 @@ def cost_rows(run):
         billed = (run.get('billing') or {}).get('cost_total')
         if billed is not None:
             costs['total_usd'] = billed
+        elif run.get('fal_units_usd') is not None:
+            # Until fal posts the charge: billable units × list price.
+            costs['total_usd'] = run['fal_units_usd']
     rows = []
     for label, token_key, cost_key in [
         ('Input', 'input_tokens', 'input_usd'),

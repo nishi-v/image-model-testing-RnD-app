@@ -33,7 +33,7 @@ def fetch_request_billing(request_id, key, time_utc):
         else:
             raise ValueError('Incomplete pagination')
         if not events:
-            return {**base, 'status': 'pending', 'message': 'No billing event available yet. Refresh billing later.'}
+            return {**base, 'status': 'pending', 'message': 'fal has not posted this charge yet; checking again for about 2 minutes.'}
         totals = {}
         for field in ('cost_subtotal', 'cost_discount', 'cost_total'):
             values = []
@@ -58,3 +58,39 @@ def fetch_request_billing(request_id, key, time_utc):
     except Exception:
         message = 'Billing lookup unavailable. Retry later.'
     return {**base, 'status': 'unavailable', 'message': message}
+
+
+_unit_prices = {}
+
+
+def fetch_unit_price(endpoint_id, key):
+    """fal list price per billing unit for a model, e.g. {'unit_price': '0.015', 'unit': 'image'}; None if unavailable.
+    Successful lookups are cached for the server's lifetime; failures are retried next time."""
+    if endpoint_id in _unit_prices:
+        return _unit_prices[endpoint_id]
+    if not key:
+        return None
+    try:
+        request = Request('https://api.fal.ai/v1/models/pricing?' + urlencode({'endpoint_id': endpoint_id}),
+                          headers={'Authorization': 'Key ' + key})
+        with urlopen(request, timeout=10) as response:
+            data = json.load(response)
+        row = next((item for item in data.get('prices', []) if item.get('endpoint_id') == endpoint_id), None)
+        if not row or row.get('unit_price') is None:
+            return None
+        price = {'unit_price': str(Decimal(str(row['unit_price']))), 'unit': row.get('unit'),
+                 'currency': row.get('currency', 'USD')}
+        _unit_prices[endpoint_id] = price
+        return price
+    except Exception:
+        return None
+
+
+def units_cost(billable_units, price):
+    """USD for a request: billable units (x-fal-billable-units header) × list unit price."""
+    if billable_units is None or not price or price.get('currency', 'USD') != 'USD':
+        return None
+    try:
+        return str((Decimal(str(billable_units)) * Decimal(price['unit_price'])).quantize(Decimal('0.000001')).normalize())
+    except Exception:
+        return None
