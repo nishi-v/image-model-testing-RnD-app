@@ -44,7 +44,7 @@ def render_live_log():
     encoded = base64.b64encode(text.encode('utf-8')).decode('ascii')
     log_panel.html(f"""
         <style>
-        .vto-live-log {{position:fixed;right:18px;top:65px;z-index:999;
+        .vto-live-log {{position:fixed;right:18px;top:65px;z-index:1000100;
             background:#171b24;color:#f2f2f2;border:1px solid #555;
             border-radius:8px;padding:10px;max-width:calc(100vw - 36px);}}
         .vto-live-log[open] {{inset:60px 16px 16px 16px;width:auto;
