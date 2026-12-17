@@ -1,6 +1,5 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import base64
 import html
 import hashlib
 import io
@@ -15,6 +14,8 @@ from app.prompt_service import build_prompt, GARMENT_SLOTS
 from app.models import MODELS
 from app.catalog import load_catalog, user_images
 from app.previews import show_catalog_preview
+from app.session_store import restore_session, save_runs, save_state
+from app import jobs
 from app.image_viewer import image_viewer
 from app.vto_backend import image_size
 from main import run_generation
@@ -25,24 +26,14 @@ st.set_page_config(page_title='VTO model comparison', layout='wide')
 st.title('Garment try-on · model testing')
 st.caption('Compare Vertex Nano Banana 3 and fal image-edit models using the Women VTO prompts.')
 
-if 'runs' not in st.session_state: st.session_state.runs = []
-
-if 'activity_log' not in st.session_state:
-    st.session_state.activity_log = []
-
-
-log_panel = st.empty()
+# Restores runs, live log and selections after a page refresh (same ?session= URL).
+restore_session()
 
 
 def render_live_log():
-    blocks = []
-    for entry in st.session_state.activity_log:
-        details = entry.get('details')
-        body = details if isinstance(details, str) else json.dumps(details, ensure_ascii=False, indent=2)
-        blocks.append(f"[{entry['time']}]  {entry['event']}\n{body}")
-    text = '\n\n' .join(blocks)
-    encoded = base64.b64encode(text.encode('utf-8')).decode('ascii')
-    log_panel.html(f"""
+    text = '\n'.join(f"[{entry['time']}]  {entry.get('message') or entry.get('event')}"
+                     for entry in st.session_state.activity_log)
+    st.html(f"""
         <style>
         .vto-live-log {{position:fixed;right:18px;top:65px;z-index:1000100;
             background:#171b24;color:#f2f2f2;border:1px solid #555;
@@ -56,30 +47,47 @@ def render_live_log():
             overflow-wrap:anywhere;font:14px/1.65 ui-monospace,monospace;
             background:#10141c;border:1px solid #394253;border-radius:6px;
             padding:16px;box-sizing:border-box;tab-size:2;}}
-        .vto-live-log a {{color:#8ac7ff;}}
         </style>
         <details class="vto-live-log">
           <summary>Live log ({len(st.session_state.activity_log)})</summary>
           <pre>{html.escape(text or 'Selections and generation progress appear here.')}</pre>
-          <a href="data:text/plain;base64,{encoded}" download="vto-session.log">Download session log</a>
         </details>
     """)
 
 
-def record_activity(event, details):
+def record_activity(message):
+    """Append a short human-readable line; prompts and provider responses stay out of the live log."""
     st.session_state.activity_log.append({
-        'time': datetime.now(ZoneInfo('Asia/Kolkata')).isoformat(timespec='seconds'),
-        'event': event, 'details': details,
+        'time': datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%H:%M:%S'),
+        'message': message,
     })
-    render_live_log()
+    save_state()
 
 
-def track_selection(name, value):
+def track_selection(name, value, message):
     snapshot = json.dumps(value, sort_keys=True, default=str)
     previous = st.session_state.setdefault('activity_selections', {})
     if previous.get(name) != snapshot:
         previous[name] = snapshot
-        record_activity(name, value)
+        if message:
+            record_activity(message)
+
+
+# Backend progress events shown in the live log; anything else (provider logs, usage, timings) is omitted.
+FAL_STATUS_MESSAGES = {'Queued': 'Queued at fal…', 'InProgress': 'Generating image…', 'Completed': 'fal finished generating'}
+
+
+def progress_message(entry, input_count):
+    event, details = entry.get('event'), entry.get('details') or {}
+    if event == 'upload_completed':
+        return f"Uploaded image {details.get('image_number')} of {input_count}"
+    if event == 'vertex_request_started':
+        return 'Sent to Vertex AI, generating image…'
+    if event == 'fal_submitted':
+        return f"Submitted to fal (request {str(details.get('request_id', ''))[:8]})"
+    if event == 'fal_status':
+        return FAL_STATUS_MESSAGES.get(details.get('status'))
+    return None
 
 try:
     secret = st.secrets.get('FAL_KEY', '')
@@ -150,8 +158,8 @@ if person_mode == 'Choose from catalog':
             with column:
                 show_catalog_preview(path)
                 if st.button(path.stem, key='user_' + path.name, type='primary' if selected_user == path.name else 'secondary', use_container_width=True):
-                    record_activity('User selected', path.stem)
                     st.session_state.selected_user = path.name
+                    record_activity(f'Selected person: {path.stem}')
                     st.rerun()
     if selected_user:
         selected_path = next((path for path in users if path.name == selected_user), None)
@@ -181,8 +189,8 @@ if product_mode == 'Choose from catalog':
             with column:
                 show_catalog_preview(item['images']['front_1'])
                 if st.button(item['name'], key='product_pick_' + item['name'], type='primary' if selected_product == item['name'] else 'secondary', use_container_width=True):
-                    record_activity('Product selected', item['name'])
                     st.session_state.selected_product = item['name']
+                    record_activity(f"Selected product: {item['name']}")
                     st.rerun()
     selected = next((item for item in products if item['name'] == selected_product), None)
     if selected:
@@ -255,15 +263,23 @@ if colour_change and not changes:
 if not changes:
     changes = None
 
-track_selection('Model and settings', {'model': model, 'resolution': tier, 'settings': options})
-track_selection('Image sources', {'person': person_mode, 'product': product_mode})
+setting_text = ', '.join(f'{name}: {value}' for name, value in options.items() if value is not None)
+track_selection('Model and settings', {'model': model, 'resolution': tier, 'settings': options},
+                f'Model: {model} · {tier}' + (f' · {setting_text}' if setting_text else ''))
+track_selection('Image sources', {'person': person_mode, 'product': product_mode},
+                f'Sources: person {person_mode.lower()}, product {product_mode.lower()}')
 if person_mode != 'Choose from catalog':
-    track_selection('Uploaded person', {'name': uploaded_person.name, 'sha256': hashlib.sha256(person).hexdigest()} if uploaded_person else None)
+    track_selection('Uploaded person', {'name': uploaded_person.name, 'sha256': hashlib.sha256(person).hexdigest()} if uploaded_person else None,
+                    f'Uploaded person: {uploaded_person.name}' if uploaded_person else None)
 if product_mode != 'Choose from catalog':
-    track_selection('Uploaded garments', [{'name': upload.name, 'sha256': hashlib.sha256(upload.getvalue()).hexdigest()} for upload in uploads])
-track_selection('Garment views', keys)
-track_selection('Product attributes', product)
-track_selection('Colour changes', changes)
+    track_selection('Uploaded garments', [{'name': upload.name, 'sha256': hashlib.sha256(upload.getvalue()).hexdigest()} for upload in uploads],
+                    'Uploaded garments: ' + ', '.join(upload.name for upload in uploads) if uploads else None)
+track_selection('Garment views', keys, 'Garment views: ' + ', '.join(slot_labels[key] for key in keys) if keys else None)
+attributes_key = 'Product attributes ' + (st.session_state.get('selected_product', '') if product_mode == 'Choose from catalog' else 'upload')
+track_selection(attributes_key, product,
+                'Product attributes edited' if attributes_key in st.session_state.get('activity_selections', {}) else None)
+track_selection('Colour changes', changes,
+                'Colour changes: ' + ', '.join(f'{component} → {colour}' for component, colour in changes) if changes else None)
 
 # Reset only when prompt inputs change, not when switching models or rerunning.
 prompt_context = json.dumps([keys, product, changes], sort_keys=True)
@@ -288,41 +304,81 @@ if kind != 'vertex' and person and 'front_1' in slots and not assignment_errors:
 
 if errors:
     st.info(' '.join(errors))
-if st.button('Generate try-on', type='primary', disabled=bool(errors) or (not vertex_config if kind == 'vertex' else not key)):
-    live_logs = []
-    def show_log(entry):
-        live_logs.append(entry)
-        record_activity(entry.get('event', 'generation'), entry.get('details', entry))
-    show_log({'event': 'selected_inputs',
-              'person': st.session_state.get('selected_user') if person_mode == 'Choose from catalog' else 'Uploaded person',
-              'product': product.get('product_name'), 'garment_slots': keys,
-              'product_attributes': product, 'colour_changes': changes})
-    try:
-        with st.spinner('Uploading images and generating…'):
-            run = run_generation(
-                model=model, garment_keys=keys,
-                person=person, garments=[slots[k] for k in keys],
-                prompt=st.session_state.edit_prompt,
-                tier=tier, options=options, label_number=len(st.session_state.runs) + 1,
-                vertex_config=vertex_config if kind == 'vertex' else None,
-                on_log=show_log,
-            )
-            run['user_name'] = Path(selected_user).stem if person_mode == 'Choose from catalog' else Path(uploaded_person.name).stem
-            run['product_name'] = product.get('product_name') or (
-                selected['name'] if product_mode == 'Choose from catalog' else uploaded_product_name)
-            run['resolution'] = tier
-            run['garment_front'] = slots['front_1']
-            run['logs'] = live_logs.copy()
-            run['product_attributes'] = product.copy()
-            run['colour_changes'] = changes
-            st.session_state.runs.insert(0, run)
+session_id = st.session_state.session_id
+active_job = jobs.current(session_id)
+generating = bool(active_job and not active_job.done)
+if st.button('Generate try-on', type='primary',
+             disabled=generating or bool(errors) or (not vertex_config if kind == 'vertex' else not key)):
+    # Capture every input now; the background job keeps running if settings change or the page reruns.
+    person_name = (Path(st.session_state.get('selected_user', '')).stem if person_mode == 'Choose from catalog'
+                   else Path(uploaded_person.name).stem)
+    product_name = product.get('product_name') or (
+        selected['name'] if product_mode == 'Choose from catalog' else uploaded_product_name)
+    request = dict(
+        model=model, garment_keys=keys, person=person, garments=[slots[k] for k in keys],
+        prompt=st.session_state.edit_prompt, tier=tier, options=dict(options),
+        label_number=len(st.session_state.runs) + 1,
+        vertex_config=vertex_config if kind == 'vertex' else None,
+    )
+    extras = {'user_name': person_name, 'product_name': product_name, 'resolution': tier,
+              'garment_front': slots['front_1'], 'product_attributes': product.copy(), 'colour_changes': changes}
+
+    def work(job, request=request, extras=extras, kind=kind):
+        job.log({'event': 'selected_inputs', 'person': person_name, 'product': product_name,
+                 'garment_slots': request['garment_keys'], 'colour_changes': extras['colour_changes']})
+        run = run_generation(**request, on_log=job.log)
+        run.update(extras)
+        run['logs'] = list(job.entries)
         if kind != 'vertex':
-            run['billing'] = fetch_request_billing(run['request_id'], billing_key, run['time_utc'])
-        st.success('Generation complete.')
-    except Exception as exc:
-        show_log({'event': 'failed', 'error_type': type(exc).__name__})
-        message = ('Vertex request failed. Check server logs and service-account configuration.' if kind == 'vertex' else (str(exc).replace(key, '[redacted]') if key else str(exc)))
-        st.error(f'Generation failed. {type(exc).__name__}: {message}')
+            try:
+                run['billing'] = fetch_request_billing(run['request_id'], billing_key, run['time_utc'])
+            except Exception as exc:
+                run['billing'] = {'message': f'Billing not available: {type(exc).__name__}'}
+        return run
+
+    record_activity(f"Generating try-on: {person_name} × {product_name or 'product'} with {model} ({tier})…")
+    jobs.start(session_id, f'{model} ({tier})', work).kind = kind
+    st.session_state.job_error = None
+    st.rerun()
+
+
+@st.fragment(run_every=2)
+def generation_status():
+    """Poll the background job, stream its progress into the live log, and collect the result."""
+    job = jobs.current(st.session_state.session_id)
+    if not job:
+        return
+    shown = st.session_state.setdefault('job_entries_shown', 0)
+    input_count = len(job.entries[0]['garment_slots']) + 1 if job.entries else 0
+    for entry in job.entries[shown:]:
+        message = progress_message(entry, input_count)
+        if message:
+            record_activity(message)
+    st.session_state.job_entries_shown = len(job.entries)
+    if not job.done:
+        st.info(f'Generating with {job.description}… You can change settings meanwhile; this run keeps going.')
+        return
+    jobs.clear(st.session_state.session_id)
+    st.session_state.job_entries_shown = 0
+    if job.error:
+        exc = job.error
+        record_activity(f'Generation failed: {type(exc).__name__}')
+        message = ('Vertex request failed. Check server logs and service-account configuration.' if job.kind == 'vertex'
+                   else str(exc).replace(key, '[redacted]') if key else str(exc))
+        st.session_state.job_error = f'Generation failed. {type(exc).__name__}: {message}'
+    else:
+        run = job.run
+        st.session_state.runs.insert(0, run)
+        save_runs()
+        record_activity(f"Image generated: {run['label']} · {run['output_size'][0]}×{run['output_size'][1]} in {run['total_seconds']}s")
+        st.session_state.job_error = None
+    st.rerun()
+
+
+if active_job:
+    generation_status()
+if st.session_state.get('job_error'):
+    st.error(st.session_state.job_error)
 
 def result_preview(data):
     """Bound display size without changing downloadable image bytes."""
@@ -364,7 +420,12 @@ def render_results():
                     re.sub(r'[^a-zA-Z0-9._-]+', '-', str(part)).strip('._-')
                     for part in filename_parts
                 )
-                name = st.text_input('Download filename', value=default_name, key=f'name_{run["request_id"]}')
+                def remember_name(run=run):
+                    # The renamed file is also used as this run's label in side-by-side comparison.
+                    run['display_name'] = st.session_state[f'name_{run["request_id"]}'].strip()
+                    save_runs()
+                name = st.text_input('Download filename', value=run.get('display_name') or default_name,
+                                     key=f'name_{run["request_id"]}', on_change=remember_name)
                 safe_name = re.sub(r'[^a-zA-Z0-9._-]+', '_', name).strip('._') or 'vto'
                 fmt = Image.open(io.BytesIO(run['image'])).format or 'PNG'
                 ext = {'JPEG': 'jpg', 'WEBP': 'webp', 'PNG': 'png'}.get(fmt, 'png')
@@ -374,9 +435,6 @@ def render_results():
                 st.write(f"Model: **{run['model']}** · {run['view']} · {run['input_count']} input images")
                 st.write(f"Total: **{run['total_seconds']} s** · Upload: {run['upload_seconds']} s · {'Vertex' if run.get('provider') == 'Vertex AI' else 'fal'} request: {run['fal_request_seconds']} s")
                 st.markdown('**Cost and token breakdown**')
-                if run.get('provider') != 'Vertex AI':
-                    if st.button('Refresh billing', key=f"billing_{run['request_id']}"):
-                        run['billing'] = fetch_request_billing(run['request_id'], billing_key, run['time_utc'])
                 st.table(cost_rows(run))
                 if run.get('provider') == 'Vertex AI':
                     st.caption('Gemini costs are calculated from reported token usage and configured rates; they are not invoice charges.')
@@ -385,7 +443,7 @@ def render_results():
                     if billing.get('cost_total') is not None:
                         st.caption('Total is the actual fal billing-event charge. Input/output costs appear only when explicitly returned in USD.')
                     else:
-                        st.caption(billing.get('message', 'Actual billing is not available yet. Refresh billing to check.'))
+                        st.caption(billing.get('message', 'Actual billing was not available yet when the run finished.'))
                 if run.get('provider') != 'Vertex AI':
                     with st.expander('fal response · tokens, usage and cost', expanded=True):
                         units = run.get('fal_billable_units')
@@ -406,27 +464,12 @@ def render_results():
                             st.json(run['queue_metrics'])
                     with st.expander('Full fal response'):
                         st.json(run.get('provider_response', {}))
-                        st.download_button(
-                            'Download fal response',
-                            json.dumps(run.get('provider_response', {}), indent=2),
-                            file_name=f"fal-response-{run['request_id']}.json",
-                            key=f"response_{run['request_id']}", on_click='ignore')
                 with st.expander('Run logs'):
-                    run_log = list(run.get('logs', [])) + [{
-                        'event': 'billing_details',
-                        'request_id': run['request_id'],
-                        'model': run['model'],
-                        'provider': run.get('provider', 'fal'),
-                        'billing': run.get('billing'),
-                        'cost_and_tokens': cost_rows(run),
-                        'cost_source': 'Calculated from token usage' if run.get('provider') == 'Vertex AI' else 'fal billing events and provider response',
-                        'billable_units': run.get('fal_billable_units'),
-                        'provider_usage_and_cost': usage_fields(run.get('provider_response', {})),
-                    }]
-                    st.code(json.dumps(run_log, indent=2), language='json')
-                    st.download_button('Download logs', json.dumps(run_log, indent=2),
-                                       file_name=f"logs-{run['request_id'][:8]}.json",
-                                       key=f"logs_{run['request_id']}", on_click='ignore')
+                    input_count = run.get('input_count', 0)
+                    lines = [progress_message(entry, input_count) for entry in run.get('logs', [])]
+                    lines = [line for line in lines if line]
+                    lines.append(f"Image generated: {run['output_size'][0]}×{run['output_size'][1]} in {run['total_seconds']}s")
+                    st.code('\n'.join(lines), language=None)
                 with st.expander('Run details and tokens'):
                     details = {k:v for k,v in run.items() if k not in ('image','person','prompt','garment_front','estimated_usd')}
                     st.json(details)
@@ -435,54 +478,39 @@ def render_results():
                     st.code(run['prompt'], language=None)
                     st.download_button('Download this prompt', run['prompt'], file_name=f'prompt-{run["request_id"][:8]}.txt', key=f'prompt_{run["request_id"]}', on_click='ignore')
             if i == 0:
-                show_tab, compare_tab = st.tabs(['Show & tell', 'Compare side by side'])
-                with show_tab:
-                    for generated_run in st.session_state.runs:
-                        st.markdown(f"**{generated_run['label']}**")
-                        show_items = [
-                            (generated_run.get('user_name') or 'Original person', generated_run['person'])
-                        ]
-                        if generated_run.get('garment_front'):
-                            show_items.append((
-                                generated_run.get('product_name') or 'Garment front',
-                                generated_run['garment_front']))
-                        else:
-                            placeholder = io.BytesIO()
-                            Image.new('RGB', (240, 320), '#222936').save(placeholder, format='PNG')
-                            show_items.append(('Garment front not saved for this older run', placeholder.getvalue()))
-                        show_items.append((generated_run['model'], generated_run['image']))
-                        image_viewer(show_items, height=460,
-                                     filename=f"show-and-tell-{generated_run['request_id']}.png")
-                with compare_tab:
-                    comparison_runs = {r['request_id']: r for r in st.session_state.runs}
-                    choices = ['original'] + (['garment_front'] if run.get('garment_front') else []) + list(comparison_runs)
-                    def comparison_label(choice):
-                        if choice == 'original':
-                            return 'Original person'
-                        if choice == 'garment_front':
-                            return 'Garment front · ' + run.get('product_name', 'Product')
-                        item = comparison_runs[choice]
-                        return f"{item['label']} · {item.get('product_name', 'Product')} · {item.get('user_name', 'User')} · {choice[:8]}"
-                    selected_comparisons = st.multiselect(
-                        'Images to compare', choices,
-                        default=['original', run['request_id']],
-                        format_func=comparison_label,
-                        key=f"side_by_side_{run['request_id']}")
-                    if not selected_comparisons:
-                        st.caption('Select images above to compare.')
-                    if selected_comparisons:
-                        comparison_items = []
-                        for choice in selected_comparisons:
-                            data = (run['person'] if choice == 'original' else
-                                    run['garment_front'] if choice == 'garment_front' else
-                                    comparison_runs[choice]['image'])
-                            comparison_items.append((comparison_label(choice), data))
-                        image_viewer(comparison_items, height=520,
-                                     filename=f"comparison-{run['request_id']}.png")
+                st.markdown('**Compare side by side**')
+                comparison_runs = {r['request_id']: r for r in st.session_state.runs}
+                choices = ['original'] + (['garment_front'] if run.get('garment_front') else []) + list(comparison_runs)
+                def comparison_label(choice):
+                    if choice == 'original':
+                        return 'Original person'
+                    if choice == 'garment_front':
+                        return 'Garment front · ' + run.get('product_name', 'Product')
+                    item = comparison_runs[choice]
+                    if item.get('display_name'):
+                        return item['display_name']
+                    return f"{item['label']} · {item.get('product_name', 'Product')} · {item.get('user_name', 'User')} · {choice[:8]}"
+                selected_comparisons = st.multiselect(
+                    'Images to compare', choices,
+                    default=[c for c in ('original', 'garment_front', run['request_id']) if c in choices],
+                    format_func=comparison_label,
+                    key=f"side_by_side_{run['request_id']}")
+                if not selected_comparisons:
+                    st.caption('Select images above to compare.')
+                if selected_comparisons:
+                    comparison_items = []
+                    for choice in selected_comparisons:
+                        data = (run['person'] if choice == 'original' else
+                                run['garment_front'] if choice == 'garment_front' else
+                                comparison_runs[choice]['image'])
+                        comparison_items.append((comparison_label(choice), data))
+                    image_viewer(comparison_items, height=820,
+                                 filename=f"comparison-{run['request_id']}.png")
 
 
 
 render_results()
 
 
-render_live_log()
+# Refresh the live log while a background generation is running.
+st.fragment(run_every=2 if generating else None)(render_live_log)()
